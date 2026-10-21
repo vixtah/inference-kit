@@ -6,6 +6,7 @@ import pytest
 from inference_kit import builders
 from inference_kit.builders import (
     BuilderError,
+    BuilderUnavailable,
     ClaudeCloud,
     CodexCloud,
     CodexLocal,
@@ -74,6 +75,38 @@ def test_claude_start_fails_clearly_on_the_trust_prompt_or_no_session():
     c, _ = claude(tty=FakeGit({("claude",): done("\x1b[31mError: not logged in\x1b[0m", 1)}))
     with pytest.raises(BuilderError, match="started no session.*Error: not logged in"):
         c.start(WD, "main", "claude/fix-7", "p", base_sha="abc")
+
+
+def test_claude_bin_found_off_path_in_a_known_install_dir(monkeypatch, tmp_path):
+    # launchd's PATH has no claude (request fixer: "script: claude: No such file").
+    binary = tmp_path / "claude"
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    monkeypatch.delenv("CLAUDE_BIN", raising=False)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(builders, "KNOWN_BIN_DIRS", ("/nonexistent", str(tmp_path)))
+    c = ClaudeCloud(remote="github")
+    assert c.claude_bin == str(binary)
+    c.check()
+
+
+def test_missing_claude_is_unavailable_not_a_failed_build(monkeypatch):
+    monkeypatch.delenv("CLAUDE_BIN", raising=False)
+    monkeypatch.setenv("PATH", "/nonexistent")
+    monkeypatch.setattr(builders, "KNOWN_BIN_DIRS", ("/nonexistent",))
+    c = ClaudeCloud(remote="github")
+    with pytest.raises(BuilderUnavailable, match="claude CLI not found"):
+        c.check()
+    c, _ = claude(tty=FakeGit({("claude",): done("script: claude: No such file or directory",
+                                                 1)}))
+    with pytest.raises(BuilderUnavailable):
+        c.start(WD, "main", "claude/fix-7", "p", base_sha="abc")
+    assert issubclass(BuilderUnavailable, BuilderError)
+
+
+def test_codex_cloud_check_reports_a_missing_cli():
+    with pytest.raises(BuilderUnavailable):
+        CodexCloud(env="e", codex_bin="/nonexistent/codex").check()
 
 
 def _remote(heads: dict, messages: dict):

@@ -57,6 +57,12 @@ class BuilderError(RuntimeError):
     """A builder couldn't start or collect a task (the message says why)."""
 
 
+class BuilderUnavailable(BuilderError):
+    """This machine can't run the builder (its CLI isn't installed or isn't
+    found). Nothing was started; once the environment is fixed a retry can
+    work, so callers should keep the task rather than fail it."""
+
+
 @dataclass
 class Handle:
     """A started task, JSON-serialisable (``to_dict`` / ``from_dict``) so the
@@ -147,8 +153,37 @@ def _git(runner: Runner, workdir: Path, *args: str, timeout: float = 120, input=
     return (proc.stdout or "").strip()
 
 
+# Where CLIs live when the caller's PATH doesn't have them (launchd's PATH is
+# minimal): the native installer, Homebrew, /usr/local and npm's global bin.
+KNOWN_BIN_DIRS = ("~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin",
+                  "~/.claude/local", "~/.npm-global/bin")
+
+
+def _executable(path: str) -> bool:
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
 def _resolve(name: str, env_var: str) -> str:
-    return os.environ.get(env_var) or shutil.which(name) or name
+    """``$env_var``, else ``name`` on PATH, else a known install location;
+    the bare name when none has it (``_require`` then says so)."""
+    found = os.environ.get(env_var) or shutil.which(name)
+    if found:
+        return found
+    for folder in KNOWN_BIN_DIRS:
+        path = os.path.join(os.path.expanduser(folder), name)
+        if _executable(path):
+            return path
+    return name
+
+
+def _require(binary: str, env_var: str) -> str:
+    """``binary`` as a runnable absolute path, or ``BuilderUnavailable``."""
+    path = binary if os.path.isabs(binary) else shutil.which(binary)
+    if path and _executable(path):
+        return path
+    raise BuilderUnavailable(
+        f"{os.path.basename(binary)} CLI not found (looked on PATH and in "
+        f"{', '.join(KNOWN_BIN_DIRS)}); install it or set {env_var}")
 
 
 # Appended to the caller's prompt: where the work goes and how we know it's finished.
@@ -191,6 +226,10 @@ class ClaudeCloud:
         self.claude_bin = claude_bin or _resolve("claude", "CLAUDE_BIN")
         self.runner, self.tty_runner, self.clock = runner, tty_runner, clock
 
+    def check(self) -> None:
+        """Raise ``BuilderUnavailable`` when the ``claude`` CLI can't be run."""
+        self.claude_bin = _require(self.claude_bin, "CLAUDE_BIN")
+
     def failed_branch(self, branch: str) -> str:
         return f"{branch}-failed"
 
@@ -213,6 +252,8 @@ class ClaudeCloud:
                 f"Claude Code asks whether to trust {workdir}; run `claude` once in the "
                 "repository's main checkout and trust it")
         m = re.search(r"\b(session_[A-Za-z0-9]+)\b", out)
+        if not m and "No such file or directory" in out:
+            raise BuilderUnavailable(f"claude --cloud couldn't run: {clean_output(out)}")
         if not m:
             raise BuilderError(f"claude --cloud started no session (exit {proc.returncode}): "
                                f"{clean_output(out)}")
@@ -293,6 +334,13 @@ class CodexCloud:
     @property
     def codex_bin(self) -> str:
         return self._bin or codex.resolve_codex_bin()
+
+    def check(self) -> None:
+        """Raise ``BuilderUnavailable`` when the ``codex`` CLI can't be run."""
+        try:
+            _require(self.codex_bin, "CODEX_BIN")
+        except codex.CodexError as exc:
+            raise BuilderUnavailable(str(exc)) from exc
 
     def _codex(self, workdir: Path, *args: str, timeout: float = 120):
         env = {k: v for k, v in os.environ.items() if k not in ("OPENAI_API_KEY",)}
@@ -384,6 +432,7 @@ __all__ = [
     "DEFAULT_TIMEOUT",
     "Builder",
     "BuilderError",
+    "BuilderUnavailable",
     "ClaudeCloud",
     "CodexCloud",
     "CodexLocal",
