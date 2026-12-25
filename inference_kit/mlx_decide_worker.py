@@ -12,8 +12,14 @@ import time
 import mlx.core as mx
 from mlx_lm import load
 
+# MLX keeps freed GPU buffers for reuse, by default up to its whole memory
+# limit. Prompts differ in length, so few are reused: one worker held 76 GB
+# after 40 hours.
+CACHE_LIMIT_BYTES = 1 << 30
+
 
 def main():
+    mx.set_cache_limit(CACHE_LIMIT_BYTES)
     try:
         model, tokenizer = load(sys.argv[1])
     except Exception as exc:
